@@ -44,7 +44,7 @@ echo ""
 
 # 第 4 步: 批量获取评论数
 echo "步骤 4: 批量获取评论统计"
-cat "$OUTPUT_DIR/comment_urls.txt" | obscura scrape - \
+obscura scrape $(cat "$OUTPUT_DIR/comment_urls.txt") \
   --concurrency 5 \
   --eval "({
     url: location.href,

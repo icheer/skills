@@ -19,8 +19,15 @@ bash scripts/install-obscura.sh
 - 验证安装
 
 **环境变量:**
-- `OBSCURA_VERSION`: 指定版本 (默认: latest)
+- `OBSCURA_VERSION`: 指定版本 (默认: latest),如 `v0.2.9`
+- `OBSCURA_VARIANT`: 包变体后缀 (默认: 空,即带渲染的标准包)。要使用 `--stealth` 必须设为 `stealth`;可选 `stealth` / `no-render` / `no-render-stealth`
 - `OBSCURA_INSTALL_DIR`: 安装目录 (默认: ~/.local/bin)
+
+```bash
+OBSCURA_VARIANT=stealth bash scripts/install-obscura.sh
+```
+
+下载后会用官方 `SHA256SUMS` 校验安装包,不一致则终止;取不到校验文件时给出警告后继续。
 
 ### install-obscura.ps1 (Windows)
 Windows PowerShell 版本的安装脚本。
@@ -31,7 +38,8 @@ Windows PowerShell 版本的安装脚本。
 ```
 
 **参数:**
-- `-Version`: 指定版本 (默认: latest)
+- `-Version`: 指定版本 (默认: latest),如 `v0.2.9`
+- `-Variant`: 包变体后缀 (默认: 空)。要使用 `--stealth` 必须设为 `stealth`
 - `-InstallDir`: 安装目录 (默认: $env:USERPROFILE\.local\bin)
 
 ---

@@ -3,6 +3,9 @@
 set -e
 
 VERSION="${OBSCURA_VERSION:-latest}"
+# 包变体后缀: "" (默认,带渲染) | stealth | no-render | no-render-stealth
+# 要用 --stealth 必须装 stealth 变体
+VARIANT="${OBSCURA_VARIANT:-}"
 INSTALL_DIR="${OBSCURA_INSTALL_DIR:-$HOME/.local/bin}"
 TEMP_DIR=$(mktemp -d)
 
@@ -51,7 +54,16 @@ detect_platform() {
 
 # 下载二进制文件
 download_obscura() {
-    DOWNLOAD_URL="https://github.com/h4ckf0r0day/obscura/releases/${VERSION}/download/obscura-${PLATFORM}.tar.gz"
+    ARCHIVE="obscura-${PLATFORM}${VARIANT:+-$VARIANT}.tar.gz"
+    # GitHub 两种路径形式不同：latest 是 /releases/latest/download/<file>，
+    # 指定 tag 是 /releases/download/<tag>/<file>
+    RELEASES="https://github.com/h4ckf0r0day/obscura/releases"
+    if [ "$VERSION" = "latest" ]; then
+        ASSET_BASE="$RELEASES/latest/download"
+    else
+        ASSET_BASE="$RELEASES/download/$VERSION"
+    fi
+    DOWNLOAD_URL="$ASSET_BASE/$ARCHIVE"
 
     info "从以下地址下载: $DOWNLOAD_URL"
 
@@ -61,6 +73,33 @@ download_obscura() {
         wget -q "$DOWNLOAD_URL" -O "$TEMP_DIR/obscura.tar.gz" || error "下载失败"
     else
         error "需要 curl 或 wget 来下载文件"
+    fi
+
+    # 校验 SHA-256（官方每个 release 附带 SHA256SUMS；校验文件取不到时给出警告）
+    local sums="$ASSET_BASE/SHA256SUMS"
+    if curl -fsSL "$sums" -o "$TEMP_DIR/SHA256SUMS" 2>/dev/null; then
+        local expected actual
+        expected=$(awk -v f="$ARCHIVE" '$2 == f {print $1}' "$TEMP_DIR/SHA256SUMS")
+        # Linux 有 sha256sum；macOS 只有 shasum -a 256；都没有则跳过校验
+        if command -v sha256sum &> /dev/null; then
+            actual=$(sha256sum "$TEMP_DIR/obscura.tar.gz" | awk '{print $1}')
+        elif command -v shasum &> /dev/null; then
+            actual=$(shasum -a 256 "$TEMP_DIR/obscura.tar.gz" | awk '{print $1}')
+        else
+            warn "系统没有 sha256sum / shasum，跳过校验"
+            actual=""
+        fi
+        if [ -z "$actual" ]; then
+            :   # 已给出警告
+        elif [ -z "$expected" ]; then
+            warn "SHA256SUMS 中没有 $ARCHIVE，跳过校验"
+        elif [ "$expected" != "$actual" ]; then
+            error "SHA-256 校验失败: 期望 $expected，实际 $actual"
+        else
+            info "SHA-256 校验通过"
+        fi
+    else
+        warn "无法获取 SHA256SUMS，跳过校验"
     fi
 
     info "下载完成"

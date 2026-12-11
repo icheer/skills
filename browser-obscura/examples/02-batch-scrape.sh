@@ -37,7 +37,7 @@ echo ""
 # 3. 从文件读取 URL
 echo "3. 从文件读取 URL:"
 printf "%s\n" "${URLS[@]}" > /tmp/urls.txt
-cat /tmp/urls.txt | obscura scrape - \
+obscura scrape $(cat /tmp/urls.txt) \
   --eval "({ url: location.href, title: document.title })" \
   --concurrency 3 \
   --format json \

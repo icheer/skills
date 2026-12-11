@@ -8,6 +8,9 @@
 ```bash
 cd browser-obscura
 bash scripts/install-obscura.sh
+
+# 需要隐身模式(--stealth)时装 stealth 版
+OBSCURA_VARIANT=stealth bash scripts/install-obscura.sh
 ```
 
 **Windows PowerShell:**

@@ -4,7 +4,8 @@ description: >
   Browser Obscura - 无头浏览器自动化技能。基于 Rust 的 Obscura 引擎,
   支持 fetch 单页抓取(HTML/Text/Markdown/Links/Assets/Cookies/截图/JS 执行)、
   scrape 批量抓取、serve CDP 服务器(Puppeteer/Playwright 可连)、
-  mcp 面向 Agent 的浏览器工具集、隐身反指纹模式、代理、会话持久化。
+  mcp 面向 Agent 的浏览器工具集、隐身反指纹模式(--platform、指纹种子、命名身份)、代理、
+  会话持久化。
   当任务需要渲染 JS 的页面抓取、页面截图、批量采集、或无头浏览器自动化时使用。
 ---
 
@@ -12,7 +13,7 @@ description: >
 
 一个轻量级、高性能的无头浏览器自动化工具,基于 Rust 编写的 Obscura 引擎。
 
-> **当前已知最新版本**: Obscura v0.2.7
+> **当前已知最新版本**: Obscura v0.2.9
 > **升级**: 运行 `bash scripts/install-obscura.sh` (Linux/macOS) 或 `.\scripts\install-obscura.ps1` (Windows)
 
 ## 📋 功能概览
@@ -36,11 +37,26 @@ description: >
 # Linux/macOS
 bash scripts/install-obscura.sh
 
+# 安装隐身版（要跑 --stealth 必须用这一种）
+OBSCURA_VARIANT=stealth bash scripts/install-obscura.sh
+
 # Windows PowerShell
 .\scripts\install-obscura.ps1
 ```
 
-> Windows 发行包已内置所需的 Visual C++ 运行库 DLL,无需额外安装 VC++ Redistributable。
+**发行包变体**(同一平台有四种,包名后缀决定功能集):
+
+| 后缀 | 渲染(截图/PDF) | 隐身 `--stealth` |
+|---|---|---|
+| 无后缀 | ✅ | ❌ |
+| `-stealth` | ✅ | ✅ |
+| `-no-render` | ❌ | ❌ |
+| `-no-render-stealth` | ❌ | ✅ |
+
+- 用了不含隐身功能的包,`--stealth` 不会生效。`obscura --version` 不区分变体,拿不准时装 `-stealth` 版。
+- 另有仅 Linux x86-64 的 `-webgl-preview` 包,见「注意事项和限制 → WebGL」。
+- 每个 release 附带 `SHA256SUMS`,可用 `sha256sum -c` 校验下载的包。
+- Windows 发行包已内置所需的 Visual C++ 运行库 DLL,无需额外安装 VC++ Redistributable。
 
 ### 基础使用
 
@@ -271,13 +287,18 @@ obscura scrape \
 ```
 
 **从文件读取 URL**
+
+`scrape` 只从参数接收 URL,**不读 stdin**——`scrape -` 会把 `-` 当成相对 URL 报 `Invalid URL`。把文件内容展开成参数:
+
 ```bash
 # urls.txt 每行一个 URL
-obscura scrape - --eval "document.title" < urls.txt
+xargs obscura scrape --eval "document.title" < urls.txt
 
-# 或使用管道
-cat urls.txt | obscura scrape - --eval "document.title"
+# 等价写法
+obscura scrape $(cat urls.txt) --eval "document.title"
 ```
+
+> `--concurrency` 默认 10,URL 很多时注意对目标站点的压力。
 
 #### 3.2 并发控制
 
@@ -375,6 +396,10 @@ obscura --proxy socks5://user:pass@proxy.example.com:1080 \
   --eval "document.title"
 ```
 
+#### 4.4 代理失败不会回退直连
+
+`--proxy` 配置无效(格式错误、无法解析)时命令**直接报错退出**,不会悄悄改用本机 IP 直连。排查时先确认代理 URL 格式和连通性。日志里代理凭据会被打码。
+
 ---
 
 ### 5. Cookie 和存储管理
@@ -394,6 +419,32 @@ obscura --storage-dir ./browser-data \
 > **serve 模式下的连接隔离**: 多个 CDP 客户端连接同一个 `--storage-dir` 的 serve 实例时,
 > 每个连接获得独立的 localStorage 写时复制快照和全新的 IndexedDB,互不污染;
 > 连接关闭后,变更过的 localStorage 键会合并回持久 profile。
+
+**`--storage-dir` 的生效范围:**
+
+| 子命令 | 是否生效 |
+|---|---|
+| `fetch` | ✅ |
+| `serve`(单 worker,默认) | ✅ |
+| `serve --workers N`(N > 1) | ❌ 不转发给 worker,登录态丢失 |
+| `scrape` | ❌ 不转发 |
+| `mcp` | ✅ 但需写在 `mcp` 之前,或用环境变量 `OBSCURA_STORAGE_DIR` |
+
+需要登录态的批量任务:用 `serve`(不加 `--workers`)挂着同一 `--storage-dir`,由 Puppeteer/Playwright 并发驱动多个页面;或改用多个 `fetch`。
+
+```bash
+# MCP: 存储目录放在子命令之前
+obscura --storage-dir ./session mcp
+```
+
+其他要点:
+- 只持久化 cookies 和 `localStorage`。**IndexedDB 和 `sessionStorage` 不落盘**,重启后丢失。
+- Cookie 罐上限:每个域名 180 条、总计 3,300 条,超出淘汰最旧的。
+- 保存失败(目录无法创建等)只打一条 error 日志;`--quiet` 会把它吞掉。依赖登录态时别加 `--quiet`,或事后确认 `cookies.json` 存在:
+  ```bash
+  ls ./session/cookies.json
+  ```
+- `cookies.json` 是明文的登录凭据,整个目录按凭据仓库对待:不进版本控制、不进共享备份。
 
 #### 5.2 导出 Cookies
 
@@ -427,6 +478,8 @@ obscura --storage-dir ./session \
 - 屏蔽 `navigator.webdriver`
 - 追踪器域名拦截 (3,520+ 域名)
 
+> 仅 `-stealth` 发行包支持。标准包上该参数不会生效,见「安装 Obscura」。
+
 ```bash
 # 启用隐身模式
 obscura --stealth fetch https://example.com --dump text
@@ -439,6 +492,18 @@ obscura --stealth --proxy socks5://user:pass@proxy.example.com:1080 \
 obscura --stealth fetch https://example.com --screenshot page.png
 ```
 
+**隐身模式挡不住的情况**(遇到就换思路,不要原地重试):
+
+| 能应对 | 不能应对 |
+|---|---|
+| 检查 TLS 指纹 / User-Agent 的基础检测 | Cloudflare 交互式挑战 |
+| 依赖第三方统计脚本可达的站点 | DataDome、Akamai 主动挑战 |
+| | 验证码 |
+| | 基于 IP 的限流(换代理) |
+| | TCP/IP 被动指纹(见下) |
+
+TCP/IP 被动指纹由内核决定,Obscura 改不了:同一个二进制在 Linux 和 macOS 上发出的 SYN 包不一样。在意这一点,就把 Obscura 跑在目标系统的主机/VM 上,或经由目标系统的代理出口。
+
 #### 6.2 隐身模式最佳实践
 
 ```bash
@@ -450,8 +515,73 @@ obscura --stealth \
   fetch https://example.com --dump text
 ```
 
-> **注意**: 显式指定的 `--user-agent` 会**覆盖**隐身模式的随机 UA 指纹,
-> 同时作用于请求头和 `navigator.userAgent`。不指定则使用隐身模式自带的指纹。
+> **注意**: 显式指定的 `--user-agent` 会**覆盖**隐身模式的 UA,
+> 同时作用于请求头、client hints 和 `navigator.userAgent`。不指定则使用隐身模式自带的指纹。
+
+**时区和地理位置要与代理出口对齐。** 时区默认是 `Europe/Berlin`,用其他地区的代理时不改就会自相矛盾:
+
+```bash
+OBSCURA_TIMEZONE=America/New_York OBSCURA_GEOLOCATION="40.7128,-74.0060" \
+  obscura --stealth --proxy socks5://us-proxy:1080 \
+  fetch https://example.com --dump text
+```
+
+#### 6.3 选择伪装的操作系统 (`--platform`)
+
+隐身身份默认声称是 Windows。`--platform` 让 UA、client hints、HTTP/2 指纹和 `navigator` 一起切换到指定系统:
+
+```bash
+obscura --stealth --platform macos fetch https://example.com --dump text
+obscura --stealth --platform linux  fetch https://example.com --dump text
+obscura --stealth --platform host   fetch https://example.com --dump text   # 跟随本机系统
+```
+
+#### 6.4 持久指纹 (`--fingerprint-seed`)
+
+屏幕尺寸、CPU 核数、设备内存、模拟音频等值默认每次启动随机。想让同一"身份"跨导航、跨 worker、跨重启保持一致,给它固定一个种子(0 ~ 4294967295 的整数):
+
+```bash
+OBSCURA_FINGERPRINT_SEED=3742901571 obscura --stealth serve --port 9222
+```
+
+- 种子**不固定** UA、TLS 指纹、IP 和原生渲染器,复现时要保持相同的构建版本和其他设置。
+- 想分开的身份用不同的种子和进程;复用同一种子反而让站点能把会话关联起来。
+
+#### 6.5 命名身份 (`obscura identity`)
+
+把代理、时区、地理位置、`--platform`、指纹种子、隐身开关和存储目录打包成一个命名身份,之后一条 `--identity` 就能复现整套配置,不用每次拼一长串参数。
+
+```bash
+# 创建身份（所有选项都可省略）
+obscura identity add alice \
+  --proxy 'http://user:${ALICE_PROXY_PASS}@proxy.example.com:8080' \
+  --timezone America/New_York \
+  --geolocation 40.71,-74.00 \
+  --platform macos \
+  --fingerprint-seed 3742901571 \
+  --stealth
+
+# 管理命令
+obscura identity list              # 列出所有身份
+obscura identity show alice        # 查看设置（代理密码打码）
+obscura identity add alice --force ...   # 覆盖设置，保留 cookies
+obscura identity remove alice      # 删除设置和默认存储目录
+obscura identity profiles          # 列出可用的内置浏览器 profile
+```
+
+```bash
+# 使用：--identity 是全局参数，放在子命令前后都行
+obscura --identity alice fetch https://example.com --dump text
+obscura serve --port 9222 --identity alice
+obscura --identity alice scrape url1 url2 --eval "document.title"
+obscura --identity alice mcp
+```
+
+**要点:**
+- **优先级**: 显式参数(`--proxy`、`--user-agent`、`--storage-dir`、`--platform`) > 身份里保存的值 > 环境变量(`OBSCURA_PROFILE`、`OBSCURA_TIMEZONE`、`OBSCURA_GEOLOCATION`、`OBSCURA_FINGERPRINT_SEED`)。命令行或身份里任一处带 `--stealth` 即开启隐身。
+- **代理密码用 `${VAR}` 引用**而不是写明文: 单引号包住 URL 防止 shell 展开,Obscura 每次加载身份时才读取该变量,变量未设置或为空则直接报错。
+- 身份自带存储目录(默认 `~/.config/obscura/identities/<name>/storage`,Windows 为 `%APPDATA%\obscura\identities`),cookies 和 localStorage 持久化其中。`fetch`、单 worker `serve`、`mcp` 可用;`scrape` 和多 worker `serve` 不继承存储目录,其余设置照常继承。
+- 一个身份配一个粘性代理会话,时区/地理位置设成代理所在地区。同一个 IP 在多个身份间切换本身就是可疑信号。
 
 ---
 
@@ -572,13 +702,14 @@ obscura serve --workers 4 \
 # 静默日志（页面大量 console 告警时降噪）
 obscura serve --quiet --port 9222
 
-# 就绪文件：V8 初始化完成、端口绑定后原子写入地址，供脚本/systemd 等待
+# 就绪文件：V8 初始化完成、端口绑定后原子写入地址，供脚本/systemd 等待（仅 --workers 1）
 obscura serve --ready-file /tmp/obscura.ready --port 9222
 
 # 允许访问 file:// URL（默认在网络加载层统一拦截——包括页面脚本发起的请求和子资源，防读取本地文件；仅可信网络下开启）
 obscura serve --allow-file-access --port 9222
 ```
 
+> `--ready-file` 与 `--workers N`(N > 1)不能同时使用,否则启动即报 `--ready-file requires --workers 1`。多 worker 时改为轮询 `http://127.0.0.1:<port>/json/version` 判断就绪。
 #### 8.4 与 Puppeteer 集成
 
 ```javascript
@@ -780,6 +911,26 @@ export OBSCURA_NETWORK_BODY_BUFFER_BYTES=4194304
 obscura fetch https://example.com --dump text
 ```
 
+```bash
+# 持久存储目录（mcp 只能通过这个变量或 mcp 之前的 --storage-dir 指定）
+export OBSCURA_STORAGE_DIR=./session
+
+# 时区（默认 Europe/Berlin）与 navigator.geolocation 坐标
+export OBSCURA_TIMEZONE=America/New_York
+export OBSCURA_GEOLOCATION="40.7128,-74.0060"
+
+# 持久指纹种子（0 ~ 4294967295）
+export OBSCURA_FINGERPRINT_SEED=3742901571
+
+# 固定 / 轮换内置浏览器 profile
+export OBSCURA_PROFILE=2             # 按序号固定一个 profile
+export OBSCURA_ROTATE_PROFILE=1      # 每个浏览器上下文随机；用持久指纹种子时建议关闭轮换或固定 profile
+
+# MCP 联网搜索：OBSCURA_WEB_SEARCH=keenable（见“MCP 服务器模式”）
+```
+
+完整列表见官方 [Environment variables](https://github.com/h4ckf0r0day/obscura/blob/main/docs/Environment-variables.md)。
+
 ---
 
 ## 🎯 实际应用场景
@@ -861,7 +1012,7 @@ obscura fetch https://blog.example.com \
   --quiet | grep "/post/" > article_urls.txt
 
 # 2. 批量抓取文章内容
-cat article_urls.txt | obscura scrape - \
+obscura scrape $(cat article_urls.txt) \
   --concurrency 20 \
   --eval "({
     url: location.href,
@@ -940,9 +1091,26 @@ Obscura **不是** Chrome 的完整实现，某些功能有差异：
 - ❌ 原生媒体解码
 - ❌ GPU 效果
 - ❌ PDF 结构化输出
+- ⚠️ WebGL:标准包里 `canvas.getContext('webgl')` 返回 `null`(见下)
 - ⚠️ 长尾 CSS 特性
 - ⚠️ 部分 Web APIs
 - ⚠️ 系统字体光栅化
+
+**WebGL 预览版(仅 Linux x86-64,可选)**
+
+依赖 WebGL 的图表/3D 页面在标准包里画不出来。需要时改用单独的 `obscura-x86_64-linux-webgl-preview.tar.gz`(内含图形 helper 和运行库,该包的 CLI 同样支持 `--stealth`),并显式开启:
+
+```bash
+# 前置：安装 bubblewrap，且允许非特权用户命名空间
+OBSCURA_WEBGL_ENABLE=1 \
+OBSCURA_WEBGL_HELPER="$PWD/obscura-webgl-helper" \
+OBSCURA_WEBGL_RUNTIME_DIR="$PWD/runtime" \
+./obscura fetch 'data:text/html,<canvas></canvas>' \
+  --eval "document.querySelector('canvas').getContext('webgl') !== null"
+# 最后一行输出 true 即可用；false 说明 bwrap 缺失、沙箱或图形初始化失败
+```
+
+这是预览级子集,不是完整 WebGL:仅 WebGL 1(无 WebGL 2、视频/立方体贴图、OffscreenCanvas、上下文恢复),每个文档最多 4 个上下文,每个 helper 累计 5 秒 CPU 预算。页面不请求 WebGL 就不会启动 helper。
 
 ### 2. 多语句 JavaScript 陷阱
 

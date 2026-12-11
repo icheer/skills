@@ -43,7 +43,7 @@ while true; do
   echo "[$(date)] 开始第 $ITERATION 次扫描..."
 
   # 批量抓取所有新闻源
-  cat "$URLS_FILE" | obscura scrape - \
+  obscura scrape $(cat "$URLS_FILE") \
     --concurrency 5 \
     --timeout 30 \
     --eval "({

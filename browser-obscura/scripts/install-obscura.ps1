@@ -1,6 +1,9 @@
 # Obscura 自动安装脚本 - Windows PowerShell
 param(
     [string]$Version = "latest",
+    # 包变体后缀: "" (默认,带渲染) | stealth | no-render | no-render-stealth
+    # 要用 --stealth 必须装 stealth 变体
+    [string]$Variant = "",
     [string]$InstallDir = "$env:USERPROFILE\.local\bin"
 )
 
@@ -25,7 +28,14 @@ function Get-Platform {
 function Download-Obscura {
     param([string]$Platform)
 
-    $downloadUrl = "https://github.com/h4ckf0r0day/obscura/releases/$Version/download/obscura-$Platform.zip"
+    $archive = "obscura-$Platform.zip"
+    if ($Variant) { $archive = "obscura-$Platform-$Variant.zip" }
+    # GitHub 两种路径形式不同：latest 是 /releases/latest/download/<file>，
+    # 指定 tag 是 /releases/download/<tag>/<file>
+    $releases = "https://github.com/h4ckf0r0day/obscura/releases"
+    if ($Version -eq "latest") { $assetBase = "$releases/latest/download" }
+    else { $assetBase = "$releases/download/$Version" }
+    $downloadUrl = "$assetBase/$archive"
     $tempDir = [System.IO.Path]::GetTempPath() + [System.Guid]::NewGuid().ToString()
     $tempZip = "$tempDir\obscura.zip"
 
@@ -38,6 +48,23 @@ function Download-Obscura {
         Write-Info "下载完成"
     } catch {
         Write-Err "下载失败: $_"
+    }
+
+    # 校验 SHA-256（官方每个 release 附带 SHA256SUMS；取不到时给出警告）
+    $sumsFile = "$tempDir\SHA256SUMS"
+    try {
+        Invoke-WebRequest -Uri "$assetBase/SHA256SUMS" -OutFile $sumsFile -UseBasicParsing
+        $expected = ((Get-Content $sumsFile | Where-Object { $_ -match "\s+$([regex]::Escape($archive))$" }) -split "\s+")[0]
+        $actual = (Get-FileHash $tempZip -Algorithm SHA256).Hash.ToLower()
+        if (-not $expected) {
+            Write-Warn "SHA256SUMS 中没有 $archive，跳过校验"
+        } elseif ($expected -ne $actual) {
+            Write-Err "SHA-256 校验失败: 期望 $expected，实际 $actual"
+        } else {
+            Write-Info "SHA-256 校验通过"
+        }
+    } catch {
+        Write-Warn "无法获取 SHA256SUMS，跳过校验"
     }
 
     return $tempDir, $tempZip
