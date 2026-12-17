@@ -9,30 +9,21 @@ This directory should contain the following silence MP3 files for use during aud
 | `750ms.mp3` | 750 milliseconds | Relaxed pacing |
 | `1000ms.mp3` | 1000 milliseconds | Long pause, topic transitions |
 
-## How to Generate
+## Regenerating the files
 
-These files are small (1-5 KB each). Generate with ffmpeg if available:
+Keep the bundled pauses in the direct backend's 48 kHz, 96 kbps mono format.
+For the Worker's 24 kHz, 48 kbps mono output, `concat.py` substitutes one
+silent frame per original frame. Both formats use 24 ms frames, so the actual
+pause duration and subtitle timestamps stay aligned.
+
+Run this in the silence directory only when regenerating the assets. Normal
+synthesis and concatenation use the Python standard library.
 
 ```bash
-ffmpeg -f lavfi -i anullsrc=r=24000:cl=mono -t 0.25 -q:a 9 -acodec libmp3lame 250ms.mp3
-ffmpeg -f lavfi -i anullsrc=r=24000:cl=mono -t 0.50 -q:a 9 -acodec libmp3lame 500ms.mp3
-ffmpeg -f lavfi -i anullsrc=r=24000:cl=mono -t 0.75 -q:a 9 -acodec libmp3lame 750ms.mp3
-ffmpeg -f lavfi -i anullsrc=r=24000:cl=mono -t 1.00 -q:a 9 -acodec libmp3lame 1000ms.mp3
+for ms in 250 500 750 1000; do
+  ffmpeg -f lavfi -i anullsrc=r=48000:cl=mono -t "${ms}ms" \
+    -c:a libmp3lame -b:a 96k -write_xing 0 -id3v2_version 0 "${ms}ms.mp3"
+done
 ```
 
-Or with Python (requires `pydub` + ffmpeg):
-
-```python
-from pydub import AudioSegment
-for ms in [250, 500, 750, 1000]:
-    AudioSegment.silent(duration=ms).export(f"{ms}ms.mp3", format="mp3")
-```
-
-## Fallback Behavior
-
-If any silence file is missing, `concat.py` will:
-1. Print a warning indicating which file is missing
-2. Skip silence insertion for that run (segments are still concatenated)
-3. Suggest the nearest available duration
-
-The final podcast will still be generated correctly — just without inter-segment pauses.
+If the selected file is missing, `concat.py` warns and joins the clips without pauses.

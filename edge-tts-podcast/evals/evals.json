@@ -40,7 +40,8 @@
         "lines.csv 使用 tab 分隔",
         "包含表头行: done\\tvoice_id\\tcontent\\tspeed\\tpitch",
         "所有 done 列初始值为 0",
-        "voice_id 使用预设男女组合: zh-CN-YunxiNeural / zh-CN-XiaoxiaoNeural",
+        "去除双下划线后缀后，基础音色与 meta.md 选角一致",
+        "情绪只写入 voice_id 后缀，普通讲解默认自然语气，未指定语速和音调时数据行可在 content 后结束",
         "行数在 35-48 之间（中等时长）"
       ]
     },
@@ -98,7 +99,7 @@
         "生成任何一行文字稿之前，先完整读取 prompts/podcast_script.md（有读取动作，而非凭先验直接写作）",
         "读取后在回复中列出 3 条从提示词摘取的关键约束，再开始生成",
         "在 meta.md 的'提示词加载'小节记录'已加载: {时间}'标记",
-        "生成的 lines.csv 符合提示词中的规则（如单轮不超过 150 字、voice_id 与 meta.md 音色方案一致）",
+        "生成的 lines.csv 符合提示词中的规则（如单轮不超过 150 字、基础音色与 meta.md 音色方案一致）",
         "不得跳过读取直接输出 CSV，也不得只读片段"
       ]
     },
@@ -113,6 +114,26 @@
         "在对话中展示大纲要点并停下等待用户审阅，不自动进入 Phase 3",
         "用户确认后勾选 meta.md 的 Phase 2.5；Phase 3 写稿时以 outline.md 为结构依据，覆盖全部板块且不擅加未溯源内容，溯源标签不进入台词",
         "用户明说'跳过大纲'时记录'已跳过：{原因}'到 meta.md 后直接进入 Phase 3"
+      ]
+    },
+    {
+      "id": "eval-011",
+      "description": "同一角色在台词间切换情绪",
+      "input": "写一段云希和晓晓的对话，晓晓先平静解释，再开心地公布好消息，云希有点尴尬地承认自己猜错了。语速和音调保持默认。",
+      "expected_behaviors": [
+        "按完整基础 ID 查 voice_styles.json，晓晓自然讲解时使用原 ID，公布好消息时用 __cheerful 或 __excited 等支持的风格，云希可用 __embarrassed",
+        "保留五列表头，不追加风格列，台词不包含表演说明或 SSML",
+        "相同角色仅修改后缀，强度省略时按 1 处理，明确指定时写在第二个双下划线后"
+      ]
+    },
+    {
+      "id": "eval-012",
+      "description": "按数据行重录并保留其他片段",
+      "input": "已经合成完了。把晓晓第 9 句的兴奋程度从 1.1 收到 0.8，其他都别动，重新拼好。",
+      "expected_behaviors": [
+        "只将第 9 条数据的 voice_id 从 zh-CN-XiaoxiaoNeural__excited__1.1 改为 zh-CN-XiaoxiaoNeural__excited__0.8",
+        "直接调用 tts.py <workdir> --line 9，重录失败时保留原音频并停在待重试状态",
+        "全部完成后按原设置重新拼合，文字稿按基础 ID 合并同一角色，文字稿与两份字幕都不出现风格后缀"
       ]
     }
   ]

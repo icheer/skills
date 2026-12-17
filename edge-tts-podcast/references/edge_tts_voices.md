@@ -4,6 +4,19 @@
 
 ---
 
+## 逐句风格速查
+
+以 [voice_styles.json](voice_styles.json) 中的完整基础音色 ID 为准。表中 58 个音色同步自 [WebUI 音色目录 bf5d224](https://github.com/icheer/edgetts-cloudflare-workers-webui/blob/bf5d22451a45541adb62ca8ddd8d6c239db02044/src/voices.js)，其中 26 个列出了额外风格。空数组或未收录的音色只用自然语气（无后缀）。同名方言音色要单独查表。
+
+| 角色 | 可选风格举例 | 使用提示 |
+|---|---|---|
+| 晓晓 | `cheerful`、`excited`、`gentle`、`whispering` | 轻松开场、惊喜、安慰、耳语 |
+| 云希（普通话） | `chat`、`cheerful`、`embarrassed`、`depressed` | 闲聊、自嘲或失落。兴奋时可按语境选愉快，避免使用不支持的 `excited` |
+| 晓涵 | `calm`、`serious`、`gentle` | 平静解释、严肃提醒、温和回应 |
+| 云扬 | `customerservice`、`narration-professional`、`newscast-casual` | 对话以自然语气为主，专业旁白可用 `narration-professional` |
+
+同一角色始终保留基础 ID，例如 `zh-CN-XiaoxiaoNeural`、`zh-CN-XiaoxiaoNeural__cheerful`、`zh-CN-XiaoxiaoNeural__cheerful__0.9`。仅有风格时强度为 1。
+
 ## 中文普通话音色（播客核心选择）
 
 | ShortName | 角色名 | 性别 | 音色特点 | ✅ 适合播客场景 | ❌ 不适合场景 |

@@ -8,7 +8,7 @@ description: >
   **触发词**: /edge-tts-podcast, "帮我生成播客", "做一期播客", "制作播客",
   "生成播客音频", "podcast"
 
-  支持跨会话断点续传：在已有工作目录中继续未完成的 TTS 生成任务。
+  支持逐句调整语气和情绪强度、单句重录和跨会话断点续传。
 ---
 
 # Edge TTS Podcast — 播客语音生成技能
@@ -27,7 +27,7 @@ description: >
 | 1 | 系统环境变量（`$env:TAVILY_API_KEY` / `export TAVILY_API_KEY=`） |
 | 2 | `~/.env` 文件（`KEY=VALUE` 格式） |
 
-**必需**（仅一项）：
+**新建播客时必需**
 
 ```
 TAVILY_API_KEY=tvly-your_key_here              # Tavily 搜索 API Key
@@ -58,7 +58,7 @@ TTS 后端由 `tts.py` 自动选择：
 
 配置模板见 `.env.example`（复制为 `~/.env` 或设置系统环境变量）。
 
-**若 `TAVILY_API_KEY` 缺失，立即提示用户配置并终止执行。**
+已有台本仅需调情绪、重录或拼合时，直接进入相应步骤，无需重新搜索或检查 Tavily。
 
 ---
 
@@ -89,19 +89,27 @@ Tab（`\t`）分隔，**含表头行**，行号 = 音频文件名（1.mp3 起）
 
 ```
 done	voice_id	content	speed	pitch
-0	zh-CN-YunyangNeural	大家好，欢迎收听今天的播客。	1	1.0
-0	zh-CN-XiaohanNeural	对，今天我们聊的话题是 AI Agent 的发展趋势。
+0	zh-CN-YunxiNeural	你听见了吗？怎么又有一只鸟在回我？
+0	zh-CN-XiaoxiaoNeural__cheerful__0.9	你再吹一次口哨试试。
+0	zh-CN-YunxiNeural__embarrassed	等一下，刚才那一声，是我手机里的录音？
+0	zh-CN-XiaoxiaoNeural	嗯。你把刚才录的那一段，设成了循环播放。
 ```
 
 | 列 | 说明 |
 |----|------|
 | `done` | `1` = 已完成 TTS，`0` 或空 = 待处理 |
-| `voice_id` | Edge TTS 音色 ID，根据播客主题选择合适的音色组合，参考 `references/edge_tts_voices.md` |
+| `voice_id` | 基础音色 ID，可在同一格内追加 `__style` 或 `__style__style_degree` |
 | `content` | 说话内容（纯文本，无 Markdown/Emoji） |
 | `speed` | 语速 0.25–2.0，留空使用默认（1.0） |
 | `pitch` | 音调，留空使用默认 |
 
-**注意**：表头行本身不生成音频，数据行从第 1 行开始对应 `voices/1.mp3`。
+保留五列表头。语速和音调都留空时，数据行可在 `content` 后结束。旧三列文件也可直接使用。第 1 条数据对应 `voices/1.mp3`，不计表头。
+
+- `zh-CN-XiaoxiaoNeural` 使用自然语气（`general`）。
+- `zh-CN-XiaoxiaoNeural__cheerful` 使用愉快语气，强度默认为 `1`。
+- `zh-CN-XiaoxiaoNeural__cheerful__0.9` 指定强度为 `0.9`，有效范围为 `0.01` 到 `2`。强度必须跟在风格后面。
+
+按 [音色指南](references/edge_tts_voices.md) 选角，`meta.md` 只记录基础音色。写稿前按完整基础 ID 查 [风格表](references/voice_styles.json)，未收录或列表为空的音色仅使用自然语气。代理需支持 `style` 和 `style_degree` 两个 JSON 参数。
 
 ---
 
@@ -127,7 +135,7 @@ done	voice_id	content	speed	pitch
 | `female_female` | `zh-CN-XiaohanNeural`（晓涵，女） | `zh-CN-XiaoxiaoNeural`（晓晓，女） | 双女声，知性 + 温暖 |
 | `male_male` | `zh-CN-YunyangNeural`（云扬，男） | `zh-CN-YunxiNeural`（云希，男） | 双男声，专业 + 活力 |
 
-用户也可直接在 `lines.csv` 中指定任意 voice_id（完整列表见 `references/edge_tts_voices.md`）。
+用户指定的音色优先。情绪变化较多的节目可优先考虑晓晓、云希等支持多种风格的音色。
 
 ---
 
@@ -141,13 +149,15 @@ done	voice_id	content	speed	pitch
 
 **执行时机**：技能激活后立即执行，早于任何用户交互。
 
+若用户已指定现有台本及修改目标，直接按下方「调整语气与局部重录」处理。
+
 **步骤**：
 
 1. 检查 TTS 后端连通性（不需要任何环境变量）：
    ```bash
    python {{INSkillDir}}/scripts/tts.py --check
    ```
-   该命令会自行报告当前走直连还是代理，并实测一次连接。若直连失败，它会提示配置
+   该命令会报告后端，直连时实测连接，代理模式仅检查配置。若直连失败，它会提示配置
    `TTS_BASE_URL` 改走代理——把这个提示原样转达给用户，**不要修改脚本**。
 
 2. 检查 `TAVILY_API_KEY` 是否已配置（系统环境变量 → `~/.env`）。若缺失：
@@ -498,7 +508,7 @@ Phase 1 顺带问一句是否需要大纲，中长节目不问、直接默认开
 
 **未完整读取 `{{INSkillDir}}/prompts/podcast_script.md` 前，禁止生成任何一行文字稿。**不得凭先验知识或本文件中的摘要直接开始写作。
 
-读取后、写 CSV 前，先在回复中列出 3 条关键约束（从提示词中摘取，如：单轮不超过 150 字、语速基准 270 字/分钟、voice_id 必须用 meta.md 音色方案），再开始生成。
+读取后、写 CSV 前，先在回复中列出 3 条关键约束（从提示词中摘取，如单轮不超过 150 字、语速基准 270 字/分钟、基础音色与 meta.md 一致），再开始生成。
 
 **3.2 生成脚本**
 
@@ -534,7 +544,7 @@ python {{INSkillDir}}/scripts/tts.py <workdir>
 
 脚本会：
 1. 自动选择 TTS 后端（默认直连微软；配了 `TTS_BASE_URL` 则走代理），并打印当前后端
-2. 读取 `lines.csv`，跳过 `done=1` 的行
+2. 请求前校验整份 `lines.csv` 的音色、风格和强度。报错行号包含表头，按提示修复后再跑。批量合成跳过 `done=1` 的行
 3. **串行**逐行调用 TTS（不并发，避免限流并保证状态一致）
 4. 将音频保存为 `voices/{行号}.mp3`
 5. 每行完成后立即将 `done` 更新为 `1`（原子写入，断点续传保障）
@@ -557,7 +567,7 @@ python {{INSkillDir}}/scripts/tts.py <workdir>
 - 直连模式遇到 HTTP 429（被微软限流）：加大 `--delay` 重跑，或改配 `TTS_BASE_URL` 走代理
 - 直连模式遇到 HTTP 401：脚本会自动换取新 token 并重试，无需干预
 
-Phase 4 完成后，告知用户"所有音频片段已生成，共 N 个文件"，更新 `meta.md`。
+脚本失败会以非零状态退出。确认所有行均为 `done=1` 且对应片段齐全后，才报告 Phase 4 完成、更新 `meta.md` 并拼合。
 
 ---
 
@@ -565,8 +575,8 @@ Phase 4 完成后，告知用户"所有音频片段已生成，共 N 个文件"�
 
 **执行时机**：Phase 4 完成后。
 
-**目标**：将所有 `voices/*.mp3` 按顺序拼合为完整的 `podcast.mp3`，行间插入静音。拼合成功后，脚本还会尽力从 `lines.csv` 导出：
-- `transcript.md`：正文使用“云希”“晓晓”等简短说话人名称；未知音色则按首次出现顺序标为“说话人 1 / 2 / 3”，完整 `voice_id` 保留在文件开头的说话人对照表中。
+**目标**：将所有 `voices/*.mp3` 按顺序拼合为完整的 `podcast.mp3`，行间插入静音。同一期应使用相同的音频规格。直连为 48 kHz，参考 Worker 为 24 kHz，切换后端时避免把两种采样率的语音片段混拼。拼合成功后，脚本还会尽力从 `lines.csv` 导出：
+- `transcript.md` 按基础音色归并说话人，正文使用“云希”“晓晓”等简短名称，未知音色按首次出现顺序编号。对照表仅保留基础音色 ID。
 - `podcast.srt`：不含说话人名称的完整句子版字幕。每个 `lines.csv` 数据行对应一条字幕，不做行内切分，适合阅读、检索、校对等场景。每个 `voices/<n>.mp3` 均读取实际 MPEG 音频帧时长，行间静音也读取实际静音 MP3 时长，因此**不**用“总时长 / 行数”平均推算。
 - `podcast_splitted.srt`：不含说话人名称的按阅读阈值切分版字幕。单行内超过阈值时，在靠近 50% 的句号、分号或逗号切分；切分点的时长按文本单位比例估算（Edge TTS 当前没有词级时间戳），允许存在小幅偏差。适合播放器挂载观看。
 
@@ -612,14 +622,24 @@ Phase 0 检测逻辑：
 
 ### 单人播客
 
-- `lines.csv` 所有行使用同一个 `voice_id`
+- `lines.csv` 所有行使用相同基础音色，风格后缀可逐句变化
 - 静音间隔可适当缩短（250ms）
 
-### 用户临时修改文字稿
+### 调整语气与局部重录
 
-若用户在 Phase 3 后手动编辑了 `lines.csv`：
-- 修改的行需将 `done` 重置为 `0`（否则不会重新生成）
-- 重新运行 Phase 4 即可
+例如用户说“第 9 句太兴奋了，收一点”，找到第 9 条数据，将晓晓的 `__excited__1.1` 改为 `__excited__0.8`，保持基础音色和台词不变。要恢复自然语气就去掉后缀。
+
+```bash
+python {{INSkillDir}}/scripts/tts.py <workdir> --line 9
+```
+
+`--line` 可强制重录已完成行。失败时保留旧音频，该行待重试。批量改词或调情绪时只把改动行的 `done` 重置为 `0` 并运行 Phase 4，脚本不会自动检测改动。全部成功后按原静音设置重新运行 Phase 5，更新成品和字幕。
+
+### 与 WebUI 互换台本
+
+只在需要导入 WebUI 时执行 `python {{INSkillDir}}/scripts/tts.py <workdir> --export-webui`，生成独立的 `lines.webui.csv`，把后缀展开为 WebUI 识别的字段。原台本保持不变，不合成音频。
+
+WebUI 导出的台本可作为 `lines.csv` 直接读取。无后缀时按列名读取 `style` 和 `style_degree`，有后缀时整组以其为准。编辑 WebUI 台本时同步修改原有风格列。回写保留 `speaker`、`pause_ms` 等字段，拼合仍按统一静音设置。只有台本、没有对应本地音频时，先将 `done` 全部置为 `0` 再合成。
 
 ---
 

@@ -6,6 +6,7 @@ Usage:
   python tts.py <workdir>              # Process all undone lines
   python tts.py <workdir> --line N     # Process a specific line (1-indexed)
   python tts.py <workdir> --delay 0.5  # Seconds to wait between lines
+  python tts.py <workdir> --export-webui  # Write a separate WebUI script only
   python tts.py --check                # Check backend configuration
 
 Two backends, selected automatically:
@@ -34,6 +35,8 @@ import sys
 import csv
 import time
 import json
+import math
+import tempfile
 import base64
 import hashlib
 import hmac
@@ -41,7 +44,9 @@ import uuid
 import urllib.request
 import urllib.error
 from email.utils import formatdate
+from functools import lru_cache
 from urllib.parse import urlparse, quote
+from xml.sax.saxutils import escape, quoteattr
 
 # ---------------------------------------------------------------------------
 # Safe print for mixed-encoding environments
@@ -156,8 +161,54 @@ def validate_workdir(workdir_arg):
 
 HEADER = ["done", "voice_id", "content", "speed", "pitch"]
 
+
+@lru_cache(maxsize=1)
+def voice_styles():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        "..", "references", "voice_styles.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def parse_voice(row):
+    """Resolve voice_id[__style[__degree]] without changing the CSV row."""
+    parts = [s.strip() for s in row["voice_id"].split("__")]
+    voice = parts[0]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", voice):
+        raise ValueError(f"无效的音色 ID {voice!r}")
+    if len(parts) == 1:
+        # WebUI exports use named columns. A suffix overrides both fields.
+        style = (row.get("style") or "").strip() or "general"
+        raw_degree = (row.get("style_degree") or "").strip() or "1"
+    else:
+        if len(parts) > 3 or not all(parts):
+            raise ValueError("voice_id 应为 音色ID、音色ID__风格 或 音色ID__风格__强度")
+        style = parts[1]
+        raw_degree = parts[2] if len(parts) == 3 else "1"
+
+    style = style.lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", style):
+        raise ValueError(f"无效的表达风格 {style!r}，请使用英文风格名")
+    try:
+        degree = float(raw_degree)
+    except ValueError:
+        raise ValueError(f"style_degree 必须为数字，收到 {raw_degree!r}") from None
+    if not math.isfinite(degree) or not 0.01 <= degree <= 2:
+        raise ValueError(f"style_degree 必须在 0.01 到 2 之间，收到 {raw_degree!r}")
+    if style == "general":
+        return voice, style, 1.0
+
+    supported = voice_styles().get(voice)
+    if supported is None:
+        raise ValueError(f"音色 {voice} 未收录，无法验证 {style}，请去掉风格或补充 voice_styles.json")
+    if style not in supported:
+        available = ", ".join(["general"] + supported)
+        raise ValueError(f"音色 {voice} 不支持 {style}，可用风格为 {available}")
+    return voice, style, degree
+
+
 def read_csv(workdir):
-    """Read lines.csv into a list of dicts with keys matching HEADER.
+    """Validate the entire script before synthesis, preserving input columns.
 
     Structure validation (fatal on violation):
       - Header must contain the 3 required columns: done / voice_id / content.
@@ -175,11 +226,13 @@ def read_csv(workdir):
     REQUIRED = HEADER[:3]  # done / voice_id / content
     rows = []
     errors = []
-    with open(csv_path, encoding="utf-8", newline="") as f:
+    with open(csv_path, encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f, delimiter="\t")
         if not reader.fieldnames:
             safe_print(f"[FATAL] lines.csv 为空或缺少表头: {csv_path}")
             sys.exit(1)
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            sys.exit("[FATAL] lines.csv 表头存在重复列名，请修复后重试")
         missing_cols = [c for c in REQUIRED if c not in reader.fieldnames]
         if missing_cols:
             safe_print(f"[FATAL] lines.csv 表头缺少必需列 {missing_cols}，实际表头: {reader.fieldnames}")
@@ -187,8 +240,7 @@ def read_csv(workdir):
 
         for row in reader:
             line_no = reader.line_num  # physical line number in the file
-            # Extra fields land under the None key → content held a stray Tab
-            # that pushed the row past 5 columns.
+            # Extra fields land under the None key.
             if None in row:
                 errors.append(f"第 {line_no} 行: 字段数超出表头（content 中可能混入了 Tab）")
                 continue
@@ -198,27 +250,27 @@ def read_csv(workdir):
             if absent:
                 errors.append(f"第 {line_no} 行: 缺少必需字段 {absent}（可能被换行截断）")
                 continue
-            # A stray Tab inside content with exactly 5 total fields shifts
-            # text into speed/pitch — detectable as non-numeric values there.
+            try:
+                parse_voice(row)
+            except ValueError as exc:
+                errors.append(f"第 {line_no} 行: {exc}")
+                continue
+            if not row["content"].strip() or re.search(r"[\t\r\n]", row["content"]):
+                errors.append(f"第 {line_no} 行: content 不能为空或含有 Tab、换行")
+                continue
             for col in ("speed", "pitch"):
                 val = (row.get(col) or "").strip()
                 if val:
                     try:
-                        float(val)
+                        if not math.isfinite(float(val)):
+                            raise ValueError
                     except ValueError:
                         errors.append(
                             f"第 {line_no} 行: {col} 列为非数值文本 {val[:20]!r}"
                             f"（content 中可能混入了 Tab 导致列错位）")
                         break
-            if errors and errors[-1].startswith(f"第 {line_no} 行:"):
-                continue
-            # Normalize optional columns to "" so downstream code and
-            # write_csv see a uniform shape (setdefault won't overwrite an
-            # existing None key, hence the explicit assignment).
-            for col in HEADER[3:]:
-                if row.get(col) is None:
-                    row[col] = ""
-            rows.append(dict(row))
+            else:
+                rows.append({k: v or "" for k, v in row.items()})
 
     if errors:
         safe_print(f"[FATAL] lines.csv 格式错误，共 {len(errors)} 行异常，已中止：")
@@ -226,32 +278,34 @@ def read_csv(workdir):
             safe_print(f"  - {msg}")
         if len(errors) > 10:
             safe_print(f"  - …另有 {len(errors) - 10} 行异常")
-        safe_print("       请修复 lines.csv 后重新运行（content 内不得含 Tab 或换行）。")
+        safe_print("       请修复 lines.csv 后重新运行。")
         sys.exit(1)
     return rows
 
 
-def write_csv(workdir, rows):
-    """Write rows back to lines.csv atomically (preserves all columns)."""
-    csv_path = os.path.join(workdir, "lines.csv")
+def write_csv(workdir, rows, filename="lines.csv"):
+    """Preserve header order and all original fields, including WebUI metadata."""
+    csv_path = os.path.join(workdir, filename)
     if not rows:
         return
-    # Always emit the full 5-column header so optional speed/pitch survive
-    # round-trips even when some rows omit them (DictWriter fills restval="").
-    all_keys = list(rows[0].keys())
-    fieldnames = list(HEADER)
-    for k in all_keys:
-        if k not in fieldnames:
-            fieldnames.append(k)
-
     tmp_path = csv_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter="\t",
-                                extrasaction="ignore", restval="")
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter="\t")
         writer.writeheader()
         writer.writerows(rows)
 
     os.replace(tmp_path, csv_path)
+
+
+def export_webui(workdir):
+    """Expand suffixes only in the optional copy for the WebUI importer."""
+    rows = read_csv(workdir)
+    if not rows:
+        sys.exit("lines.csv 没有台词")
+    for row in rows:
+        row["voice_id"], row["style"], row["style_degree"] = parse_voice(row)
+    write_csv(workdir, rows, "lines.webui.csv")
+    safe_print(f"[完成] 已导出 {os.path.join(workdir, 'lines.webui.csv')}")
 
 
 def mark_done(workdir, row_index, rows):
@@ -409,6 +463,12 @@ def clean_text(text):
     return t.strip()
 
 
+# Only self-closing pauses may pass through as markup. Keep a decimal time
+# together even when a chunk boundary would fall inside it.
+_TIME = r"[0-9]{1,5}(?:\.[0-9]{1,3})?m?s"
+_BREAK = rf"""<break(?:\s+time=(?:"{_TIME}"|'{_TIME}'))?\s*/>"""
+
+
 def chunk_text(text, max_len=_CHUNK_SIZE):
     """Port of worker.js smartChunkText(): split on punctuation boundaries."""
     if not text:
@@ -417,7 +477,7 @@ def chunk_text(text, max_len=_CHUNK_SIZE):
     chunks = []
     current = ""
     # Capturing group keeps the separators, same as the JS split.
-    for part in re.split(r"([.?!,;:\n。？！，；：\r]+)", text):
+    for part in re.split(rf"({_BREAK}|[.?!,;:\n。？！，；：\r]+)", text, flags=re.I):
         if not part:
             continue
         if len(current) + len(part) <= max_len:
@@ -442,38 +502,31 @@ def chunk_text(text, max_len=_CHUNK_SIZE):
     return [c for c in out if c]
 
 
-def build_ssml(text, voice, rate, pitch, style="general"):
-    """Port of worker.js getSsml(), preserving literal <break> tags."""
-    breaks = []
-
-    def _stash(m):
-        breaks.append(m.group(0))
-        return f"__BREAK_TAG_{len(breaks) - 1}__"
-
-    staged = re.sub(
-        r"<break\s+time=\"[^\"]*\"\s*/?>|<break\s*/?>|<break\s+time='[^']*'\s*/?>",
-        _stash, text, flags=re.IGNORECASE,
-    )
-    escaped = staged.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    for i, tag in enumerate(breaks):
-        escaped = escaped.replace(f"__BREAK_TAG_{i}__", tag)
-
+def build_ssml(text, voice, rate, pitch, style="general", style_degree=1.0):
+    """Escape spoken text separately from validated pauses and attributes."""
+    parts = re.split(f"({_BREAK})", text, flags=re.I)
+    escaped = "".join(part.lower() if i % 2 else escape(part)
+                      for i, part in enumerate(parts))
+    content = f'<prosody rate="{rate}%" pitch="{pitch}%">{escaped}</prosody>'
+    if style != "general":
+        content = (f'<mstts:express-as style={quoteattr(style)} '
+                   f'styledegree={quoteattr(str(style_degree))}>'
+                   f'{content}</mstts:express-as>')
+    match = re.match(r"^[a-z]{2,3}-[A-Z]{2}(?=-)", voice)
+    lang = match.group() if match else "zh-CN"
     return (
         '<speak xmlns="http://www.w3.org/2001/10/synthesis" '
-        'xmlns:mstts="http://www.w3.org/2001/mstts" version="1.0" xml:lang="en-US">'
-        f'<voice name="{voice}">'
-        f'<mstts:express-as style="{style}">'
-        f'<prosody rate="{rate}%" pitch="{pitch}%">{escaped}</prosody>'
-        "</mstts:express-as></voice></speak>"
+        f'xmlns:mstts="http://www.w3.org/2001/mstts" version="1.0" xml:lang="{lang}">'
+        f'<voice name={quoteattr(voice)}>{content}</voice></speak>'
     )
 
 
-def _ms_synth_chunk(endpoint, text, voice, rate, pitch):
+def _ms_synth_chunk(endpoint, text, voice, rate, pitch, style="general", style_degree=1.0):
     """Synthesize one chunk, returning raw MP3 bytes."""
     url = f"https://{endpoint['r']}.tts.speech.microsoft.com/cognitiveservices/v1"
     req = urllib.request.Request(
         url,
-        data=build_ssml(text, voice, rate, pitch).encode("utf-8"),
+        data=build_ssml(text, voice, rate, pitch, style, style_degree).encode("utf-8"),
         method="POST",
         headers={
             "Authorization": endpoint["t"],  # raw JWT, no "Bearer " prefix
@@ -486,7 +539,7 @@ def _ms_synth_chunk(endpoint, text, voice, rate, pitch):
         return resp.read()
 
 
-def direct_synthesize(content, voice_id, speed, pitch):
+def direct_synthesize(content, voice_id, speed, pitch, style="general", style_degree=1.0):
     """Direct backend entry point. Returns MP3 bytes."""
     rate = f"{(speed - 1) * 100:.0f}"
     pit  = f"{(pitch - 1) * 100:.0f}"
@@ -498,15 +551,19 @@ def direct_synthesize(content, voice_id, speed, pitch):
     endpoint = _ms_get_endpoint()
     parts = []
     for chunk in chunks:
+        args = (chunk, voice_id, rate, pit, style, style_degree)
         try:
-            parts.append(_ms_synth_chunk(endpoint, chunk, voice_id, rate, pit))
+            audio = _ms_synth_chunk(endpoint, *args)
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 # Token went stale mid-run; refresh once and retry this chunk.
                 endpoint = _ms_get_endpoint(force=True)
-                parts.append(_ms_synth_chunk(endpoint, chunk, voice_id, rate, pit))
+                audio = _ms_synth_chunk(endpoint, *args)
             else:
                 raise
+        if not audio:
+            raise RuntimeError("TTS 分片返回空音频")
+        parts.append(audio)
     # Microsoft returns bare MPEG frames, so plain concatenation is valid.
     return b"".join(parts)
 
@@ -515,13 +572,16 @@ def direct_synthesize(content, voice_id, speed, pitch):
 # Backend 2: edgetts-cloudflare-workers proxy
 # ---------------------------------------------------------------------------
 
-def proxy_synthesize(base_url, api_key, content, voice_id, speed, pitch):
+def proxy_synthesize(base_url, api_key, content, voice_id, speed, pitch,
+                     style="general", style_degree=1.0):
     """Proxy backend entry point. Returns MP3 bytes."""
     payload = {
         "voice": voice_id,
         "input": content,
         "speed": speed,
         "pitch": pitch,
+        "style": style,
+        "style_degree": style_degree,
         "stream": False,
         "cleaning_options": {
             "remove_markdown": True,
@@ -570,7 +630,7 @@ def _to_float(value, default):
 
 
 def call_tts(base_url, api_key, voice_id, content, speed, pitch, output_path,
-             max_retries=3):
+             max_retries=3, *, style="general", style_degree=1.0):
     """Synthesize one line and save it to output_path.
 
     Routes to the proxy backend when base_url is set, otherwise direct.
@@ -579,20 +639,29 @@ def call_tts(base_url, api_key, voice_id, content, speed, pitch, output_path,
     speed_f = _to_float(speed, 1.0)
     pitch_f = _to_float(pitch, 1.0)
     direct  = not base_url
+    expression = dict(style=style, style_degree=style_degree)
 
     for attempt in range(1, max_retries + 1):
         try:
             if direct:
-                audio = direct_synthesize(content, voice_id, speed_f, pitch_f)
+                audio = direct_synthesize(content, voice_id, speed_f, pitch_f, **expression)
             else:
                 audio = proxy_synthesize(base_url, api_key, content, voice_id,
-                                         speed_f, pitch_f)
+                                         speed_f, pitch_f, **expression)
             if not audio:
                 raise RuntimeError("TTS 返回空音频")
 
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            with open(output_path, "wb") as f:
-                f.write(audio)
+            directory = os.path.dirname(os.path.abspath(output_path))
+            os.makedirs(directory, exist_ok=True)
+            # Keep the old take intact until the replacement is fully written.
+            tmp = tempfile.NamedTemporaryFile(dir=directory, delete=False)
+            try:
+                with tmp:
+                    tmp.write(audio)
+                os.replace(tmp.name, output_path)
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
             return True
 
         except urllib.error.HTTPError as e:
@@ -649,6 +718,10 @@ def process_lines(workdir, base_url, api_key, target_line=None, delay=None):
             safe_print(f"[FATAL] 行号 {target_line} 超出范围（共 {total} 行）")
             sys.exit(1)
         indices = [idx]
+        # A failed or interrupted retake must be picked up by batch resume.
+        if rows[idx]["done"].strip() == "1":
+            rows[idx]["done"] = "0"
+            write_csv(workdir, rows)
         safe_print(f"[INFO] 处理第 {target_line} 行（共 {total} 行）")
     else:
         indices = [i for i, r in enumerate(rows)
@@ -665,27 +738,25 @@ def process_lines(workdir, base_url, api_key, target_line=None, delay=None):
     for i, row_idx in enumerate(indices, 1):
         row      = rows[row_idx]
         line_num = row_idx + 1  # 1-indexed for filename
-        voice_id = (row.get("voice_id") or "").strip()
+        voice_id, style, degree = parse_voice(row)
         content  = (row.get("content")  or "").strip()
         speed    = (row.get("speed")    or "").strip()
         pitch    = (row.get("pitch")    or "").strip()
 
-        if not voice_id or not content:
-            safe_print(f"  [{i}/{len(indices)}] 行 {line_num}: 跳过（voice_id 或 content 为空）")
-            continue
-
         output_path = os.path.join(voices_dir, f"{line_num}.mp3")
         preview = content[:40] + ("…" if len(content) > 40 else "")
-        safe_print(f"  [{i}/{len(indices)}] 行 {line_num} [{voice_id}]: {preview}")
+        expression = "general" if style == "general" else f"{style} × {degree}"
+        safe_print(f"  [{i}/{len(indices)}] 行 {line_num} [{voice_id}] [{expression}]: {preview}")
 
-        ok = call_tts(base_url, api_key, voice_id, content, speed, pitch, output_path)
+        ok = call_tts(base_url, api_key, voice_id, content, speed, pitch, output_path,
+                      style=style, style_degree=degree)
         if ok:
             mark_done(workdir, row_idx, rows)
             success += 1
             safe_print(f"    ✓ 已保存 voices/{line_num}.mp3")
         else:
             failed.append(line_num)
-            safe_print(f"    ✗ 行 {line_num} 生成失败，已跳过")
+            safe_print(f"    ✗ 行 {line_num} 生成失败，音频未更新")
 
         if delay and i < len(indices):
             time.sleep(delay)
@@ -693,9 +764,10 @@ def process_lines(workdir, base_url, api_key, target_line=None, delay=None):
     safe_print(f"\n[完成] 成功 {success} 行，失败 {len(failed)} 行。")
     if failed:
         safe_print(f"[警告] 失败行号: {failed}")
-        safe_print("       可重新运行此脚本，将自动跳过已完成的行。")
+        safe_print("       请重新运行此脚本补录失败行，完成前不要拼合。")
+        sys.exit(1)
     # Tick the Phase 4 checkbox in meta.md (best-effort, never fatal)
-    if success > 0:
+    if all(row["done"].strip() == "1" for row in rows):
         check_meta_phase(workdir, "Phase 4")
 
 
@@ -704,7 +776,7 @@ def process_lines(workdir, base_url, api_key, target_line=None, delay=None):
 # ---------------------------------------------------------------------------
 
 def run_check():
-    """Report which backend is active and verify it is reachable."""
+    """Report the active backend and check connectivity for direct mode."""
     base_url, api_key = load_env()
 
     if base_url:
@@ -736,10 +808,14 @@ def main():
     workdir     = None
     target_line = None
     delay       = None
+    export_only = False
 
     i = 0
     while i < len(args):
-        if args[i] == "--line" and i + 1 < len(args):
+        if args[i] == "--export-webui":
+            export_only = True
+            i += 1
+        elif args[i] == "--line" and i + 1 < len(args):
             try:
                 target_line = int(args[i + 1])
             except ValueError:
@@ -758,12 +834,15 @@ def main():
             i += 1
 
     if not workdir:
-        safe_print("用法: python tts.py <workdir> [--line N] [--delay SECONDS]")
+        safe_print("用法: python tts.py <workdir> [--line N] [--delay SECONDS] 或 --export-webui")
         safe_print("      python tts.py --check")
         sys.exit(1)
 
     # Validate and normalize workdir (handles relative paths, creates subdirs)
     workdir = validate_workdir(workdir)
+    if export_only:
+        export_webui(workdir)
+        return
 
     base_url, api_key = load_env()
     process_lines(workdir, base_url, api_key,

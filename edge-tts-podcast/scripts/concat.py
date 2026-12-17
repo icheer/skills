@@ -295,8 +295,10 @@ VOICE_DISPLAY_NAMES = {
 
 
 def normalize_transcript_text(text: str) -> str:
-    """Collapse accidental line breaks while preserving a readable paragraph."""
-    return re.sub(r"\s+", " ", (text or "")).strip()
+    """Keep only spoken text in both the transcript and subtitle exports."""
+    text = re.sub(r"</?(?:break|mstts:express-as|prosody|voice|speak)\b[^>]*>",
+                  "", text or "", flags=re.I)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def export_transcript(workdir: str) -> str | None:
@@ -329,7 +331,8 @@ def export_transcript(workdir: str) -> str | None:
 
     for row in rows:
         content = normalize_transcript_text(row.get("content", ""))
-        voice_id = (row.get("voice_id") or "").strip()
+        # A change in expression never introduces another speaker.
+        voice_id = (row.get("voice_id") or "").partition("__")[0].strip()
         if not content:
             continue
 
@@ -616,6 +619,19 @@ def export_srt(workdir: str, voice_files: list, silence_path: str | None,
 # Concatenation
 # ---------------------------------------------------------------------------
 
+def match_silence(silence: bytes, voice: bytes) -> bytes:
+    """Keep the bundled pauses at the Worker MP3's sample rate."""
+    # Bundled MPEG-1 (48 kHz, 96 kbps) and Worker MPEG-2 (24 kHz,
+    # 48 kbps) mono frames both last 24 ms. An empty MPEG-2 frame has
+    # zero side information and no coded samples. Replacing frame for
+    # frame preserves the measured SRT pauses without switching rates.
+    if (voice.startswith(b"\xff\xf3\x64") and silence.startswith(b"\xff\xfb\x74")
+            and len(silence) % 288 == 0):
+        silent_frame = b"\xff\xf3\x64\xc4" + bytes(140)
+        return silent_frame * (len(silence) // 288)
+    return silence
+
+
 def concat_mp3_files(voice_files: list, silence_path: str | None,
                      output_path: str) -> None:
     """Concatenate MP3 files with optional silence between them."""
@@ -636,6 +652,8 @@ def concat_mp3_files(voice_files: list, silence_path: str | None,
 
             # Insert silence between segments (not after the last one)
             if silence_data and idx < len(voice_files) - 1:
+                if idx == 0:
+                    silence_data = match_silence(silence_data, data)
                 out.write(silence_data)
                 total_bytes += len(silence_data)
 
