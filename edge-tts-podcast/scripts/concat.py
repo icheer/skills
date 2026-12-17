@@ -15,11 +15,7 @@ Usage:
   python concat.py <workdir> --subtitle-max-length 25  # subtitle line length
   python concat.py <workdir> --list                 # list files only, no concat
 
-Silence files are looked up relative to this script:
-  scripts/silence/250ms.mp3
-  scripts/silence/500ms.mp3
-  scripts/silence/750ms.mp3
-  scripts/silence/1000ms.mp3
+The first clip selects scripts/silence/<sample_rate>/<duration>ms.mp3.
 
 If the silence file is missing, a warning is printed and silence is skipped.
 SRT timing uses durations parsed from actual MPEG audio frames. Long text is
@@ -170,13 +166,19 @@ def find_voice_files(voices_dir: str) -> list:
     return sorted(files, key=extract_num)
 
 
-def find_silence_file(silence_ms: int) -> str | None:
-    """Return path to the silence MP3 for the given duration, or None."""
+def find_silence_file(silence_ms: int, first_voice: str) -> str | None:
+    """Choose a bundled pause using the actual audio, independent of TTS settings."""
+    frame = next(_mp3_frames(first_voice), None)
+    if frame is None:
+        safe_print(f"[警告] 无法识别首段采样率，跳过静音: {first_voice}")
+        return None
+    _, sample_rate = frame
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    silence_dir = os.path.join(script_dir, "silence")
+    silence_dir = os.path.join(script_dir, "silence", str(sample_rate))
     candidate = os.path.join(silence_dir, f"{silence_ms}ms.mp3")
     if os.path.isfile(candidate):
         return candidate
+    safe_print(f"[警告] 未找到匹配的静音文件，跳过静音: {candidate}")
     return None
 
 
@@ -196,19 +198,16 @@ _BITRATES = {
 }
 
 
-def get_mp3_duration(path: str) -> tuple[float, int] | None:
-    """Return ``(duration_seconds, frame_count)`` from valid MPEG frames."""
+def _mp3_frames(path: str):
+    """Yield (sample count, sample rate) for each complete MPEG audio frame."""
     try:
         with open(path, "rb") as f:
-            data = f.read()
+            data = clean_mp3(f.read())
     except OSError as error:
-        safe_print(f"[警告] 无法读取 MP3 时长: {path}: {error}")
-        return None
+        safe_print(f"[警告] 无法读取 MP3: {path}: {error}")
+        return
 
-    data = strip_id3v1(strip_id3v2(data))
     offset = 0
-    duration = 0.0
-    frame_count = 0
     data_length = len(data)
 
     while offset + 4 <= data_length:
@@ -258,9 +257,17 @@ def get_mp3_duration(path: str) -> tuple[float, int] | None:
             offset += 1
             continue
 
-        duration += samples_per_frame / sample_rate
-        frame_count += 1
+        yield samples_per_frame, sample_rate
         offset += frame_length
+
+
+def get_mp3_duration(path: str) -> tuple[float, int] | None:
+    """Return ``(duration_seconds, frame_count)`` from valid MPEG frames."""
+    duration = 0.0
+    frame_count = 0
+    for samples, sample_rate in _mp3_frames(path):
+        duration += samples / sample_rate
+        frame_count += 1
 
     if not frame_count:
         safe_print(f"[警告] 未从 MP3 中识别到有效音频帧，无法计算时长: {path}")
@@ -619,19 +626,6 @@ def export_srt(workdir: str, voice_files: list, silence_path: str | None,
 # Concatenation
 # ---------------------------------------------------------------------------
 
-def match_silence(silence: bytes, voice: bytes) -> bytes:
-    """Keep the bundled pauses at the Worker MP3's sample rate."""
-    # Bundled MPEG-1 (48 kHz, 96 kbps) and Worker MPEG-2 (24 kHz,
-    # 48 kbps) mono frames both last 24 ms. An empty MPEG-2 frame has
-    # zero side information and no coded samples. Replacing frame for
-    # frame preserves the measured SRT pauses without switching rates.
-    if (voice.startswith(b"\xff\xf3\x64") and silence.startswith(b"\xff\xfb\x74")
-            and len(silence) % 288 == 0):
-        silent_frame = b"\xff\xf3\x64\xc4" + bytes(140)
-        return silent_frame * (len(silence) // 288)
-    return silence
-
-
 def concat_mp3_files(voice_files: list, silence_path: str | None,
                      output_path: str) -> None:
     """Concatenate MP3 files with optional silence between them."""
@@ -652,8 +646,6 @@ def concat_mp3_files(voice_files: list, silence_path: str | None,
 
             # Insert silence between segments (not after the last one)
             if silence_data and idx < len(voice_files) - 1:
-                if idx == 0:
-                    silence_data = match_silence(silence_data, data)
                 out.write(silence_data)
                 total_bytes += len(silence_data)
 
@@ -741,19 +733,16 @@ def main():
 
     # Silence file
     silence_path = None
-    if silence_ms > 0:
+    if silence_ms > 0 and len(voice_files) > 1:
         valid_durations = [250, 500, 750, 1000]
         # Round to nearest valid duration
         nearest = min(valid_durations, key=lambda x: abs(x - silence_ms))
         if nearest != silence_ms:
             safe_print(f"[INFO] 静音时长 {silence_ms}ms → 使用最近可用值 {nearest}ms")
             silence_ms = nearest
-        silence_path = find_silence_file(silence_ms)
+        silence_path = find_silence_file(silence_ms, voice_files[0])
         if silence_path:
-            safe_print(f"[INFO] 使用静音文件: {silence_path} ({silence_ms}ms)")
-        else:
-            safe_print(f"[警告] 未找到 silence/{silence_ms}ms.mp3，将不插入静音间隔")
-            safe_print(f"       请将静音文件放置于: {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'silence')}/")
+            safe_print(f"[INFO] 使用静音文件: {silence_path}")
 
     if output_path is None:
         output_path = os.path.join(workdir, "podcast.mp3")

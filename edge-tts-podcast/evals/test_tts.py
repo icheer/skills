@@ -167,7 +167,8 @@ class ScriptTests(unittest.TestCase):
 
     def test_transcript_and_subtitles(self):
         self.write(f'0\t{XIAO}\t你好\n0\t{XIAO}__gentle\t先<break time="250ms"/>听听')
-        with patch.object(tts, "direct_synthesize", return_value=(SCRIPTS/"silence/250ms.mp3").read_bytes()):
+        audio = (SCRIPTS / "silence/48000/250ms.mp3").read_bytes()
+        with patch.object(tts, "direct_synthesize", return_value=audio):
             tts.process_lines(self.work, "", "", delay=0)
         with patch.object(sys, "argv", ["concat.py", str(self.work)]):
             concat.main()
@@ -178,16 +179,36 @@ class ScriptTests(unittest.TestCase):
             self.assertNotIn("<break", text)
             self.assertEqual(text.count(XIAO), int(name.endswith(".md")))
 
-    def test_worker_pauses_match_voice_rate_and_preserve_duration(self):
-        frame = bytes.fromhex("ff f3 64 c4") + bytes(140)
+    def test_bundled_pauses_and_subtitle_timing(self):
+        self.write(f"1\t{XIAO}\t一\n1\t{YUN}\t二")
+        voices = self.work / "voices"
+        voices.mkdir()
+        for rate, header, size in [(24000, "ff f3 64 c4", 144), (48000, "ff fb 74 c4", 288)]:
+            audio = (bytes.fromhex(header) + bytes(size - 4)) * 10
+            (voices / "1.mp3").write_bytes(b"ID3\x04" + bytes(6) + audio)
+            (voices / "2.mp3").write_bytes(audio)
+            for preset, seconds in [(0, 0), (250, .240), (500, .504), (750, .744), (1000, 1.008)]:
+                with self.subTest(rate=rate, preset=preset):
+                    pause = b""
+                    if preset:
+                        path = SCRIPTS / "silence" / str(rate) / f"{preset}ms.mp3"
+                        pause = path.read_bytes()
+                        self.assertEqual({r for _, r in concat._mp3_frames(path)}, {rate})
+                        self.assertAlmostEqual(concat.get_mp3_duration(path)[0], seconds)
+                    args = ["concat.py", str(self.work), "--silence", str(preset)]
+                    with patch.object(sys, "argv", args):
+                        concat.main()
+                    self.assertEqual((self.work / "podcast.mp3").read_bytes(), audio + pause + audio)
+                    start = concat.format_srt_timestamp(.240 + seconds)
+                    end = concat.format_srt_timestamp(.480 + seconds)
+                    for filename in ("podcast.srt", "podcast_splitted.srt"):
+                        self.assertIn(f"{start} --> {end}", (self.work / filename).read_text(encoding="utf-8"))
+
+    def test_no_mismatched_pause_for_unknown_or_unsupported_rate(self):
         voice = self.work / "1.mp3"
-        voice.write_bytes(frame * 10)
-        output = self.work / "joined.mp3"
-        for silence in (SCRIPTS / "silence").glob("*.mp3"):
-            concat.concat_mp3_files([voice, voice], silence, output)
-            duration, count = concat.get_mp3_duration(silence)
-            self.assertEqual(output.read_bytes(), frame * (20 + count))
-            self.assertAlmostEqual(concat.get_mp3_duration(output)[0], .48 + duration)
+        for data in (b"invalid", bytes.fromhex("ff fb 70 c4") + bytes(309)):
+            voice.write_bytes(data)
+            self.assertIsNone(concat.find_silence_file(500, voice))
 
     def test_failed_audio_replacement_preserves_old_take(self):
         output = self.work / "1.mp3"

@@ -575,7 +575,7 @@ python {{INSkillDir}}/scripts/tts.py <workdir>
 
 **执行时机**：Phase 4 完成后。
 
-**目标**：将所有 `voices/*.mp3` 按顺序拼合为完整的 `podcast.mp3`，行间插入静音。同一期应使用相同的音频规格。直连为 48 kHz，参考 Worker 为 24 kHz，切换后端时避免把两种采样率的语音片段混拼。拼合成功后，脚本还会尽力从 `lines.csv` 导出：
+**目标**：将所有 `voices/*.mp3` 按顺序拼合为完整的 `podcast.mp3`。同一期的语音片段应使用相同的音频规格，脚本会自动匹配行间静音。拼合成功后，脚本还会尽力从 `lines.csv` 导出：
 - `transcript.md` 按基础音色归并说话人，正文使用“云希”“晓晓”等简短名称，未知音色按首次出现顺序编号。对照表仅保留基础音色 ID。
 - `podcast.srt`：不含说话人名称的完整句子版字幕。每个 `lines.csv` 数据行对应一条字幕，不做行内切分，适合阅读、检索、校对等场景。每个 `voices/<n>.mp3` 均读取实际 MPEG 音频帧时长，行间静音也读取实际静音 MP3 时长，因此**不**用“总时长 / 行数”平均推算。
 - `podcast_splitted.srt`：不含说话人名称的按阅读阈值切分版字幕。单行内超过阈值时，在靠近 50% 的句号、分号或逗号切分；切分点的时长按文本单位比例估算（Edge TTS 当前没有词级时间戳），允许存在小幅偏差。适合播放器挂载观看。
@@ -589,7 +589,7 @@ python {{INSkillDir}}/scripts/concat.py <workdir> --silence 500
 ```
 
 参数说明：
-- `--silence N`：行间静音时长，单位 ms，可选值 250/500/750/1000，默认 500
+- `--silence N` 控制行间停顿，单位为毫秒。快节奏对话用 250，普通对话默认 500，舒缓叙述用 750，需要更长停顿时用 1000。设为 0 可关闭停顿。
 - `--output <path>`：输出路径，默认为 `<workdir>/podcast.mp3`
 - `--subtitle-max-length N`：单条字幕最大可见单位数，默认 `40`；中文按单字计，英文按单词计。仅影响 `podcast_splitted.srt` 的长句切分，不影响音频、`transcript.md` 或 `podcast.srt`。如需长期调整默认值，可直接修改 `concat.py` 顶部的 `DEFAULT_SUBTITLE_MAX_UNITS` 常量。
 
@@ -649,4 +649,3 @@ WebUI 导出的台本可作为 `lines.csv` 直接读取。无后缀时按列名�
 2. **工作目录优先级**：所有产物集中在工作目录，避免散落在工作区
 3. **lines.csv 是状态中心**：任何时候都可以查看该文件了解进度
 4. **脚本路径**：始终使用 `{{INSkillDir}}/scripts/` 前缀调用脚本
-5. **静音文件**：`{{INSkillDir}}/scripts/silence/` 下需有 `250ms.mp3`、`500ms.mp3`、`750ms.mp3`、`1000ms.mp3`；若缺失，concat.py 会跳过静音插入并给出警告
